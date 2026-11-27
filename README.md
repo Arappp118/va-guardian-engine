@@ -1,6 +1,19 @@
-# VA-GUARDIAN // Forensic VA Report Engine (v1.0)
+<div align="center">
 
-```
+# 🛡️ VA-GUARDIAN — Forensic VA Report Engine (`v1.0`)
+
+**Automated Vulnerability Assessment (VA) Reporting Platform — Web Dashboard & CLI**  
+Mengonversi artefak hasil pemindaian keamanan menjadi laporan audit resmi **`.DOCX` (OOXML)** & **`.PDF` (Vector PangoCairo A4)** lengkap dengan watermark forensik, pemetaan CWE/CVSS, kotak PoC, dan rencana mitigasi SLA.
+
+![Version](https://img.shields.io/badge/version-1.0-0ea5e9?style=for-the-badge)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=for-the-badge&logo=python&logoColor=white)
+![Starlette](https://img.shields.io/badge/Starlette-ASGI-10b981?style=for-the-badge)
+![Docker](https://img.shields.io/badge/Docker-Ready-2496ed?style=for-the-badge&logo=docker&logoColor=white)
+![QA/QC](https://img.shields.io/badge/Pytest-9%2F9%20Passed-22c55e?style=for-the-badge)
+
+</div>
+
+```text
 +==============================================================================+
 |  __     ___       ____ _   _   _    ____  ____ ___    _    _   _             |
 |  \ \   / / \     / ___| | | | / \  |  _ \|  _ \_ _|  / \  | \ | |            |
@@ -12,11 +25,59 @@
 +==============================================================================+
 ```
 
-**VA-GUARDIAN v1.0** adalah platform otomatis berbasis Web Dashboard & CLI untuk mengonversi artefak hasil pemindaian keamanan web (`nuc_*.txt`, `nuclei.json`, `sec_finder.txt`, `200_sens.txt`, `403_sens.txt`, `param.txt`, `subdomains.txt`, `active.txt`, `js-saved/*.js`, atau arsip `.zip` / folder hasil recon & DAST) menjadi laporan resmi **Vulnerability Assessment (VA)** berbahasa Indonesia dalam format **`.DOCX` (OOXML)** dan **`.PDF` (Vector PangoCairo A4)** lengkap dengan watermark diagonal, segel forensik ASCII, pemetaan CWE/CVSS, kotak dokumentasi PoC, dan rencana mitigasi SLA.
+---
+
+## ✨ Fitur Utama
+
+| Kategori | Fitur & Kemampuan |
+|---|---|
+| **Multi-Format Input Parser** | Mendukung `nuc_*.txt` (CLI & ANSI-colored), `nuclei.json` / `.jsonl` (`nuclei -je` array maupun per-baris), `sec_finder.txt`, `js-saved/*.js`, `200_sens.txt`, `403_sens.txt`, `param.txt`, `subdomains.txt`, `active.txt` / `httpx`, `wayback`/`katana`/`gau`, serta arsip **`.zip`** dan **upload folder** langsung. |
+| **Multi-Target & Auto-Inference** | Mendeteksi domain target secara otomatis dari struktur folder/URL, menginferensi nama instansi (`.go.id`, `.ac.id`, umum), dan membuat **`00_MASTER_EXECUTIVE_SUMMARY`** otomatis jika terdapat lebih dari 1 target dalam satu batch. |
+| **Dual Output Engine (DOCX + PDF)** | Menghasilkan paket OOXML `.DOCX` murni (tanpa dependensi `python-docx`) dan `.PDF` vektor A4 (`PangoCairo`) secara paralel dari satu struktur laporan yang identik. |
+| **Klasifikasi & Intelijen CWE/CVSS** | Memetakan temuan ke **CWE**, **CVSS**, dampak bisnis, rekomendasi mitigasi teknis, prioritas SLA (`P0`–`P3`), serta petunjuk pengisian screenshot (**PoC Clue**). |
+| **Forensic Branding & Watermark** | Dilengkapi segel forensik ASCII (`85-col` presisi), watermark diagonal transparan pada PDF, header/footer klasifikasi `SANGAT RAHASIA / RESTRICTED`, serta tabel pengesahan auditor. |
+| **Keamanan Siap Publik** | Proteksi path traversal (**CWE-22**), anti zip-bomb & zip-slip, dekode aman UTF-8/UTF-16 + sanitasi XML 1.0, batas ukuran file (`50 MB/file`, `200 MB/batch`), security headers, dan **HTTP Basic Auth opsional** (`VA_ADMIN_USER` / `VA_ADMIN_PASS`). |
+| **Responsive Dark Dashboard & CLI** | Antarmuka web gelap responsif (desktop & mobile) dengan pratinjau PDF modal inline, filter severity real-time, serta CLI **`va_report_cli.py`** untuk otomasi pipeline. |
 
 ---
 
-## 1. Alur Sistem (System Flow)
+## 🖥️ Daftar Menu & Antarmuka Dashboard
+
+Berikut peta lengkap menu, panel, dan kontrol interaktif pada Web Dashboard (`/`):
+
+### 1. Header & Panel Status Engine
+- **Banner ASCII & Info Mesin:** Menampilkan versi rilis (`v1.0 Production`), status operasional (*live indicator*), format output (`.DOCX + .PDF A4`), tipe watermark, dan standar audit (`OWASP / NIST / PTES`).
+- **Tombol `Uji Coba Data Simulasi Audit`:** Menjalankan simulasi end-to-end dengan dataset contoh bawaan tanpa perlu mengunggah berkas terlebih dahulu.
+
+### 2. Panel Unggah Berkas (`1. Drop Berkas Hasil Pemindaian`)
+- **Drag & Drop Zone Interaktif:** Klik di mana saja pada area dropzone atau tarik langsung berkas/folder/`.zip`.
+- **Tombol `Pilih File / ZIP` & `Pilih Folder Scan`:** Mendukung multi-file maupun seluruh direktori (`webkitdirectory`), otomatis melewati berkas gambar/aset non-scan saat unggah folder.
+- **Kartu Panduan Format:** Ringkasan cepat format berkas yang dikenali (`Nuclei`, `Secrets & JS`, `Path & Param`, `Recon & Arsip`).
+- **Daftar Berkas & Kontrol:** Menampilkan nama relatif berkas, ukuran total batch, tombol hapus satuan (`×`), serta tombol **`Reset File`**.
+
+### 3. Panel Konfigurasi Laporan (`2. Identitas Instansi & Konfigurasi Laporan`)
+- **Input `Nama Target / Domain`:** Opsional — otomatis dideteksi dari isi scan bila dikosongkan.
+- **Input `Nama Instansi Pemilik`:** Opsional — otomatis diinferensi dari domain (mis. `Pemkab` / `Pemprov` / `Pemkot` / Akademik).
+- **Input `Nama Sistem / Aplikasi` & `Nama Auditor / Penyusun`:** Kustomisasi metadata dokumen dan blok tanda tangan pengesahan.
+- **Tombol `Analisis & Susun Laporan (.DOCX + .PDF)`:** Mendukung submit cepat via tombol **`Enter`**, dilengkapi spinner animasi progres dan status bar informatif.
+
+### 4. Panel Hasil Analisis & Filter Temuan
+- **Ringkasan Batch:** Menampilkan `Batch ID`, lokasi penyimpanan, badge mode (`MODE SIMULASI` / `HASIL ANALISIS`), tombol **`Master Summary DOCX`**, **`Preview Master PDF`** (khusus multi-target), dan **`Download Semua (.ZIP)`**.
+- **9 Kartu Metrik per Target:** `Total Temuan`, `Nuclei Hits`, `Secrets`, `HTTP 200 Sens`, `HTTP 403`, `Params`, `Berkas JS`, `Subdomains`, dan `Live Hosts`.
+- **Toolbar Filter & Pencarian:**
+  - **Tab Severity:** `Semua`, `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO` (lengkap dengan jumlah masing-masing).
+  - **Kotak Pencarian Real-Time:** Menyaring tabel berdasarkan judul temuan, CWE, URL/lokasi, atau mitigasi.
+- **Aksi Dokumen:** Tombol **`Preview PDF`**, **`Download .DOCX`**, dan **`Download .PDF`**.
+
+### 5. Modal Pratinjau PDF Inline & Manajemen Riwayat
+- **Inline PDF Preview Modal:** Membuka PDF langsung di dalam halaman tanpa pindah tab, disertai tombol **`Buka Tab Baru`**, **`Download .PDF`**, dan tutup via tombol **`Esc`** atau klik area luar modal.
+- **Riwayat Laporan Tersimpan (`VA_Reports_Output/`):**
+  - Tombol **`Refresh`** untuk memuat ulang daftar hingga 25 batch terbaru (diurutkan dari yang paling baru, lengkap dengan tanggal & ukuran total).
+  - Aksi per batch: unduh `.DOCX`, **`(Preview)`** PDF inline, unduh bundle **`ZIP`**, dan **`Hapus`** arsip batch.
+
+---
+
+## 🔄 Alur Sistem (System Flow)
 
 ```mermaid
 flowchart TD
@@ -40,7 +101,7 @@ flowchart TD
 
 ---
 
-## 2. Algoritma & Logika Inti (Core Logic)
+## ⚙️ Algoritma & Logika Inti (Core Logic)
 
 ### A. Dekode Teks, Anti-ANSI & Perlindungan ZIP (`scan_parser.py`)
 - **`decode_text_bytes()`:** Mendeteksi BOM UTF-8, UTF-16LE/BE (termasuk file PowerShell tanpa BOM berdasarkan pola byte nol), lalu memanggil `strip_ansi()` terlebih dahulu sebelum menghapus karakter kontrol ilegal (`\x00-\x08`, `\x0b`, `\x0c`, `\x0e-\x1f`, `\x7f`).
@@ -73,35 +134,35 @@ flowchart TD
 
 ---
 
-## 3. Struktur Proyek
+## 📁 Struktur Proyek
 
 ```text
 .
 ├── va_guardian/
-│   ├── app.py                 # Web Server Starlette + Dashboard UI + Security Middlewares
-│   ├── branding.py            # Banner ASCII, Watermark Seal (85-col), Header/Footer teks
-│   ├── scan_parser.py         # Parser Artefak Scan & Intelligence Engine (CWE/CVSS/Risk)
-│   ├── report_engine.py       # Generator OOXML (.DOCX) & Vector PangoCairo (.PDF)
-│   └── test_qa_qc.py          # Suite Pengujian Otomatis QA/QC (pytest)
-├── va_report_cli.py           # CLI Batch Converter
+│   ├── app.py                     # Web Server Starlette + Dashboard UI + Security Middlewares
+│   ├── branding.py                # Banner ASCII, Watermark Seal (85-col), Header/Footer teks
+│   ├── scan_parser.py             # Parser Artefak Scan & Intelligence Engine (CWE/CVSS/Risk)
+│   ├── report_engine.py           # Generator OOXML (.DOCX) & Vector PangoCairo (.PDF)
+│   └── test_qa_qc.py              # Suite Pengujian Otomatis QA/QC (pytest)
+├── va_report_cli.py               # CLI Batch Converter
 ├── jalankan_va_agent_dashboard.sh # Launcher Web Dashboard
-├── requirements.txt           # Dependensi Python
-├── Dockerfile                 # Container image siap deploy
-├── docker-compose.yml         # Orkestrasi layanan + volume persisten laporan
-├── .env.example               # Template konfigurasi environment
-├── .gitignore                 # Allowlist ketat agar data scan lokal tidak ikut ke Git
-├── README.md                  # Dokumentasi utama proyek
-└── AI_HANDOFF_MEMORY.md       # Memori konteks & arsitektur untuk handoff lintas-AI/device
+├── requirements.txt               # Dependensi Python
+├── Dockerfile                     # Container image siap deploy
+├── docker-compose.yml             # Orkestrasi layanan + volume persisten laporan
+├── .env.example                   # Template konfigurasi environment
+├── .gitignore                     # Allowlist ketat agar data scan lokal tidak ikut ke Git
+├── README.md                      # Dokumentasi utama proyek
+└── AI_HANDOFF_MEMORY.md           # Memori konteks & arsitektur untuk handoff lintas-AI/device
 ```
 
 ---
 
-## 4. Cara Penggunaan
+## 🚀 Cara Penggunaan
 
 ### A. Menjalankan Secara Lokal (Web Dashboard)
 Pastikan dependensi Python dan library sistem Pango/Cairo sudah terpasang:
 ```bash
-# Ubuntu / Debian (jika PangoCairo belum terpasang)
+# Ubuntu / Debian / Kali (jika PangoCairo belum terpasang)
 sudo apt-get update && sudo apt-get install -y python3-gi gir1.2-pango-1.0 libcairo2
 
 # Install paket Python
@@ -113,7 +174,7 @@ pip install -r requirements.txt
 # Atau tentukan port & proteksi password untuk akses publik/LAN
 VA_ADMIN_USER=admin VA_ADMIN_PASS="GantiPasswordKuat!" ./jalankan_va_agent_dashboard.sh 9000
 ```
-Buka browser ke `http://127.0.0.1:8899` (atau IP LAN yang tampil di terminal). Anda dapat langsung menguji tombol **"Uji Coba Data Simulasi Audit"** atau drag-and-drop berkas/folder/ZIP hasil pemindaian.
+Buka browser ke `http://127.0.0.1:8899` (atau IP LAN yang tampil di terminal). Anda dapat langsung menguji tombol **`Uji Coba Data Simulasi Audit`** atau drag-and-drop berkas/folder/ZIP hasil pemindaian.
 
 ### B. Menjalankan via CLI (Otomatisasi / Batch Pipeline)
 ```bash
@@ -140,7 +201,24 @@ python3 va_report_cli.py ./hasil_scan.zip \
    ```
 3. Untuk produksi internet publik, pasang reverse proxy (**Nginx / Caddy / Cloudflare Tunnel**) dengan **HTTPS/TLS** di depan port `8899`.
 
-### D. Konfigurasi Environment Variables
+---
+
+## 🔌 Endpoint API & Environment Variables
+
+### Daftar Endpoint HTTP
+| Method | Endpoint | Fungsi |
+|---|---|---|
+| `GET` | `/` | Halaman Web Dashboard UI |
+| `GET` | `/health` | Healthcheck JSON (`{"status":"ok","version":"1.0",...}` — bebas auth) |
+| `POST` | `/api/analyze` | Analisis berkas multipart + generate `.DOCX` & `.PDF` |
+| `POST` | `/api/demo` | Jalankan simulasi QA/QC dengan dataset bawaan |
+| `GET` | `/api/history` | Daftar hingga 25 batch laporan tersimpan terbaru |
+| `DELETE` | `/api/history/{batch_id}` | Hapus arsip batch tertentu secara aman |
+| `GET` | `/download/{batch_id}/{filename}` | Unduh file `.docx` atau `.pdf` |
+| `GET` | `/view/{batch_id}/{filename}` | Tampilkan PDF inline (untuk modal preview / tab browser) |
+| `GET` | `/download-zip/{batch_id}` | Unduh seluruh dokumen batch dalam satu arsip `.zip` |
+
+### Konfigurasi Environment Variables
 | Variabel | Default | Fungsi |
 |---|---|---|
 | `VA_HOST` | `0.0.0.0` | Alamat bind server |
@@ -151,7 +229,7 @@ python3 va_report_cli.py ./hasil_scan.zip \
 
 ---
 
-## 5. Pengujian QA/QC (`pytest`)
+## 🧪 Pengujian QA/QC (`pytest`)
 
 ```bash
 pytest -v va_guardian/test_qa_qc.py
