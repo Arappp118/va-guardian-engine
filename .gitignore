@@ -1,0 +1,20 @@
+# Allowlist mode: ignore EVERYTHING in workspace by default (protects local scan dumps & secrets)
+*
+
+# Allow VA-GUARDIAN v1.0 release files only
+!.gitignore
+!README.md
+!AI_HANDOFF_MEMORY.md
+!requirements.txt
+!Dockerfile
+!docker-compose.yml
+!.env.example
+!jalankan_va_agent_dashboard.sh
+!va_report_cli.py
+
+!va_guardian/
+!va_guardian/app.py
+!va_guardian/branding.py
+!va_guardian/scan_parser.py
+!va_guardian/report_engine.py
+!va_guardian/test_qa_qc.py

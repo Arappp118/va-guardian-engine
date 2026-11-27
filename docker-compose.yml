@@ -1,0 +1,15 @@
+services:
+  va-guardian:
+    build: .
+    container_name: va-guardian-engine
+    restart: unless-stopped
+    ports:
+      - "${VA_PORT:-8899}:8899"
+    environment:
+      - VA_HOST=0.0.0.0
+      - VA_PORT=8899
+      - VA_OUTPUT_BASE=/app/VA_Reports_Output
+      - VA_ADMIN_USER=${VA_ADMIN_USER:-}
+      - VA_ADMIN_PASS=${VA_ADMIN_PASS:-}
+    volumes:
+      - ./VA_Reports_Output:/app/VA_Reports_Output
