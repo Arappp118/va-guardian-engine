@@ -15,6 +15,9 @@
 !va_guardian/
 !va_guardian/app.py
 !va_guardian/branding.py
+!va_guardian/database.py
+!va_guardian/llm_advisor.py
+!va_guardian/notifier.py
 !va_guardian/scan_parser.py
 !va_guardian/report_engine.py
 !va_guardian/test_qa_qc.py

@@ -20,7 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir uvicorn starlette python-multipart httpx pytest
+RUN pip install --no-cache-dir uvicorn starlette python-multipart Pillow httpx pytest
 
 COPY va_guardian/ ./va_guardian/
 COPY va_report_cli.py jalankan_va_agent_dashboard.sh ./

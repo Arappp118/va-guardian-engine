@@ -12,6 +12,8 @@ import io
 import json
 import os
 import re
+import struct
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import defaultdict
@@ -62,6 +64,8 @@ NON_DOMAIN_JS_SUFFIXES = (
 MAX_ZIP_FILES = 2000
 MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024
 MAX_ZIP_TOTAL_BYTES = 150 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
 DEFAULT_CVSS = {
@@ -71,6 +75,93 @@ DEFAULT_CVSS = {
     "LOW": "3.1 (LOW)",
     "INFO": "0.0 (INFORMATIONAL)",
 }
+
+
+def _probe_image_meta(raw_bytes: bytes, filename: str) -> tuple[str, int, int] | None:
+    """Validate PNG/JPEG/WEBP magic bytes and extract (ext, width, height) safely."""
+    if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+        return None
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(raw_bytes) >= 24:
+        try:
+            w, h = struct.unpack(">II", raw_bytes[16:24])
+            if w > 0 and h > 0:
+                return ("png", w, h)
+        except Exception:
+            return None
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        try:
+            from PIL import Image  # optional runtime helper
+
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                w, h = im.size
+                if w > 0 and h > 0:
+                    return ("jpg", w, h)
+        except Exception:
+            # Minimal SOF parser fallback for JPEG without Pillow
+            i = 2
+            n = len(raw_bytes)
+            while i + 9 < n:
+                if raw_bytes[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = raw_bytes[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+                    h, w = struct.unpack(">HH", raw_bytes[i + 5 : i + 9])
+                    if w > 0 and h > 0:
+                        return ("jpg", w, h)
+                    break
+                if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                    i += 2
+                else:
+                    seg_len = struct.unpack(">H", raw_bytes[i + 2 : i + 4])[0]
+                    i += 2 + max(2, seg_len)
+    if raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                w, h = im.size
+                if w > 0 and h > 0:
+                    return ("webp", w, h)
+        except Exception:
+            return None
+    return None
+
+
+def make_poc_image(
+    raw_bytes: bytes,
+    filename: str,
+    caption: str = "",
+    target: str = "",
+    finding_index: int | None = None,
+) -> "PocImage | None":
+    """Validate uploaded PoC screenshot bytes and normalize WEBP -> PNG if needed."""
+    meta = _probe_image_meta(raw_bytes, filename)
+    if not meta:
+        return None
+    ext, w, h = meta
+    final_bytes = raw_bytes
+    if ext == "webp":
+        try:
+            from PIL import Image
+
+            buf = io.BytesIO()
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                im.convert("RGBA").save(buf, format="PNG")
+            final_bytes = buf.getvalue()
+            ext = "png"
+        except Exception:
+            return None
+    return PocImage(
+        filename=os.path.basename(filename) or f"poc.{ext}",
+        data=final_bytes,
+        ext=ext,
+        width=w,
+        height=h,
+        caption=caption,
+        target=target,
+        finding_index=finding_index,
+    )
 
 
 def strip_ansi(text: str) -> str:
@@ -140,6 +231,18 @@ def infer_instansi_from_domain(domain: str) -> str:
 
 
 @dataclass
+class PocImage:
+    filename: str
+    data: bytes
+    ext: str  # "png" or "jpg"
+    width: int = 0
+    height: int = 0
+    caption: str = ""
+    target: str = ""
+    finding_index: int | None = None
+
+
+@dataclass
 class Finding:
     title: str
     severity: str  # CRITICAL, HIGH, MEDIUM, LOW, INFO
@@ -153,6 +256,7 @@ class Finding:
     source_file: str = ""
     category: str = "Vulnerability"
     poc_clue: str = ""
+    owasp: str = ""
 
 
 @dataclass
@@ -169,9 +273,37 @@ class TargetScanResult:
     sens_403: list[str] = field(default_factory=list)
     secrets: list[dict[str, str]] = field(default_factory=list)
     nuclei_raw: list[dict[str, Any]] = field(default_factory=list)
+    open_ports: list[dict[str, str]] = field(default_factory=list)
+    sarif_raw: list[dict[str, Any]] = field(default_factory=list)
+    burp_zap_raw: list[dict[str, Any]] = field(default_factory=list)
+    tls_raw: list[dict[str, Any]] = field(default_factory=list)
+    inject_raw: list[dict[str, Any]] = field(default_factory=list)
+    tech_stack: list[str] = field(default_factory=list)
+    poc_images: list[PocImage] = field(default_factory=list)
+    ai_summary: str = ""
+    ai_recommendations: list[str] = field(default_factory=list)
+    ai_provider: str = ""
+    suppressed_count: int = 0
     findings: list[Finding] = field(default_factory=list)
     files_processed: list[str] = field(default_factory=list)
     raw_stats: dict[str, int] = field(default_factory=dict)
+
+    def posture_score(self) -> tuple[int, str]:
+        """Compute quantitative 0-100 Security Posture Score & Grade (A-F)."""
+        weights = {"CRITICAL": 24, "HIGH": 12, "MEDIUM": 5, "LOW": 2, "INFO": 0}
+        penalty = sum(weights.get(f.severity, 0) for f in self.findings)
+        score = max(0, min(100, 100 - penalty))
+        if score >= 90:
+            grade = "A"
+        elif score >= 75:
+            grade = "B"
+        elif score >= 60:
+            grade = "C"
+        elif score >= 40:
+            grade = "D"
+        else:
+            grade = "F"
+        return score, grade
 
     def overall_risk(self) -> tuple[str, str, str]:
         sevs = {f.severity for f in self.findings}
@@ -341,9 +473,28 @@ JS_SECRET_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("AWS Access Key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("JSON Web Token (JWT)", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("GitHub Personal Access Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+    ("Stripe Live Secret Key", re.compile(r"\bsk_live_[0-9A-Za-z]{16,}\b")),
+    ("Midtrans Server Key", re.compile(r"\b(?:SB-)?Mid-server-[0-9A-Za-z_-]{16,}\b")),
+    ("Xendit API Key", re.compile(r"\bxnd_(?:production|development)_[0-9A-Za-z]{20,}\b")),
+    ("Slack Incoming Webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
+    ("Discord Webhook URL", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+")),
+    ("Database Connection URI", re.compile(r"\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis)://[^/\s:@\"']+:[^@\s\"']+@[^\s\"'<>]+", re.I)),
     ("Private Key Material", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
     ("Hardcoded Secret / Bearer Assignment", re.compile(r"(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*['\"]([A-Za-z0-9_\-\.]{12,})['\"]", re.I)),
 ]
+
+RISKY_PORTS = {
+    "21": ("FTP Service Terbuka", "MEDIUM", "Protokol FTP mentransmisikan kredensial dalam plaintext dan rawan brute-force."),
+    "23": ("Telnet Service Terbuka", "HIGH", "Protokol Telnet tidak terenkripsi dan rawan penyadapan kredensial."),
+    "445": ("SMB/CIFS Service Terbuka ke Publik", "HIGH", "Port SMB publik berisiko terhadap serangan ransomware/lateral movement (EternalBlue/NTLM relay)."),
+    "2375": ("Docker Daemon API Tanpa TLS (Port 2375)", "CRITICAL", "API Docker tanpa TLS memungkinkan eksekusi container/RCE penuh pada host."),
+    "3306": ("MySQL Database Port Terbuka Publik", "HIGH", "Database MySQL yang terekspos ke internet rawan brute-force dan eksploitasi langsung."),
+    "3389": ("RDP Remote Desktop Terbuka Publik", "HIGH", "Layanan RDP terbuka meningkatkan risiko brute-force dan CVE remote desktop."),
+    "5432": ("PostgreSQL Database Port Terbuka Publik", "HIGH", "Database PostgreSQL terekspos ke internet tanpa isolasi VPN/firewall."),
+    "6379": ("Redis In-Memory Store Terbuka Publik", "CRITICAL", "Redis tanpa autentikasi/isolasi memungkinkan pembacaan cache sensitif hingga RCE via cron/SSH key write."),
+    "9200": ("Elasticsearch HTTP API Terbuka Publik", "HIGH", "Cluster Elasticsearch terbuka berisiko kebocoran seluruh indeks data."),
+    "27017": ("MongoDB Port Terbuka Publik", "CRITICAL", "Database MongoDB terbuka ke publik berisiko kebocoran data dan pemerasan (ransom)."),
+}
 
 SENSITIVE_SUBDOMAIN_RE = re.compile(r"^(?:dev|staging|stage|test|testing|uat|qa|beta|old|backup|db|phpmyadmin|pma|admin|cpanel|webmail|internal|intranet|vpn|git|jenkins|gitlab)[.-]", re.I)
 
@@ -596,8 +747,24 @@ def classify_file_role(filename: str, content: str) -> str:
     """Classify which scan artifact a file represents."""
     norm = filename.replace("\\", "/").lower()
     base = os.path.basename(norm)
+    if base == ".vaignore" or base.endswith(".vaignore"):
+        return "vaignore"
     if base.endswith(".js") or "/js-saved/" in "/" + norm:
         return "js_saved"
+    if base.endswith((".sarif", ".sarif.json")) or "sarif" in base:
+        return "sarif"
+    if "nmap" in base and base.endswith(".xml"):
+        return "nmap_xml"
+    if "burp" in base and base.endswith(".xml"):
+        return "burp_xml"
+    if "zap" in base and base.endswith((".json", ".xml")):
+        return "zap_xml" if base.endswith(".xml") else "zap_json"
+    if ("testssl" in base or "sslyze" in base) and base.endswith(".json"):
+        return "testssl_json"
+    if "ffuf" in base and base.endswith(".json"):
+        return "ffuf_json"
+    if "sqlmap" in base or "dalfox" in base:
+        return "inject_log"
     if "nuc" in base or "nuclei" in base:
         return "nuclei"
     if "sec_finder" in base or "secretfinder" in base or "secret" in base:
@@ -618,6 +785,22 @@ def classify_file_role(filename: str, content: str) -> str:
         return "urls"
 
     sample = strip_ansi(content[:4000])
+    if "<nmaprun" in sample:
+        return "nmap_xml"
+    if "<issues" in sample and "<issue>" in sample:
+        return "burp_xml"
+    if "<OWASPZAPReport" in sample:
+        return "zap_xml"
+    if '"alerts"' in sample and '"site"' in sample:
+        return "zap_json"
+    if '"$schema"' in sample and "sarif" in sample.lower():
+        return "sarif"
+    if '"commandline"' in sample and '"results"' in sample and '"status"' in sample:
+        return "ffuf_json"
+    if '"finding"' in sample and '"severity"' in sample and ('"cipher"' in sample or '"TLS' in sample or '"scanResult"' in sample):
+        return "testssl_json"
+    if ("[V]" in sample and "dalfox" in sample.lower()) or ("Parameter:" in sample and "Payload:" in sample):
+        return "inject_log"
     if re.search(r"^\[[^\]]+\]\s+\[[^\]]+\]\s+\[(critical|high|medium|low|info|unknown)\]", sample, re.I | re.M):
         return "nuclei"
     if '"template-id"' in sample or '"templateID"' in sample:
@@ -872,12 +1055,510 @@ def build_findings(scan: TargetScanResult) -> list[Finding]:
             )
         )
 
+    # 7. Nmap Open Ports & Risky Exposed Services
+    if scan.open_ports:
+        risky_hits = [p for p in scan.open_ports if p["port"] in RISKY_PORTS]
+        for p in risky_hits:
+            title_p, sev_p, impact_p = RISKY_PORTS[p["port"]]
+            svc_desc = f"{p['service']} {p.get('version', '')}".strip()
+            findings.append(
+                Finding(
+                    title=f"{title_p} ({p['host']}:{p['port']}/{p['proto']})",
+                    severity=sev_p,
+                    cwe="CWE-284 / CWE-668: Exposure of Resource to Wrong Sphere",
+                    cvss=DEFAULT_CVSS[sev_p],
+                    loc=f"{p['host']}:{p['port']}/{p['proto']}",
+                    desc=f"Pemindaian Nmap mendeteksi port layanan sensitif {p['port']}/{p['proto']} ({svc_desc or 'unknown'}) terbuka langsung pada host {p['host']}.",
+                    impact=impact_p,
+                    mitigation="Batasi akses port layanan internal menggunakan firewall/Security Group (hanya izinkan IP internal/VPN) dan terapkan autentikasi kuat serta enkripsi TLS.",
+                    evidence=f"- Host: {p['host']} | Port: {p['port']}/{p['proto']} | Service: {svc_desc or '-'}",
+                    source_file=p.get("source_file", "nmap.xml"),
+                    category="Network & Service Exposure",
+                    poc_clue=f"Tempelkan screenshot hasil Nmap / koneksi verifikasi pada {p['host']}:{p['port']}.",
+                )
+            )
+        non_web_ports = [p for p in scan.open_ports if p["port"] not in {"80", "443"} and p["port"] not in RISKY_PORTS]
+        if non_web_ports:
+            findings.append(
+                Finding(
+                    title=f"Inventarisasi Port Layanan Jaringan Terbuka ({len(scan.open_ports)} Port)",
+                    severity="INFO",
+                    cwe="CWE-200: Network Attack Surface Enumeration",
+                    cvss="0.0 (INFORMATIONAL)",
+                    loc=", ".join(f"{p['host']}:{p['port']}" for p in scan.open_ports[:4]),
+                    desc=f"Pemindaian Nmap mengidentifikasi total {len(scan.open_ports)} port terbuka pada infrastruktur target.",
+                    impact="Setiap port yang tidak dibutuhkan oleh layanan publik memperluas permukaan serangan jaringan.",
+                    mitigation="Terapkan prinsip least-privilege firewall dengan menutup seluruh port non-esensial dari akses internet publik.",
+                    evidence="\n".join(f"- {p['host']}:{p['port']}/{p['proto']} ({p['service']} {p.get('version', '')})".strip() for p in scan.open_ports[:10]),
+                    source_file=scan.open_ports[0].get("source_file", "nmap.xml"),
+                    category="Network & Service Exposure",
+                    poc_clue="Tempelkan screenshot ringkasan output Nmap port scanning.",
+                )
+            )
+
+    # 8. SARIF / SAST Findings
+    if scan.sarif_raw:
+        sarif_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for item in scan.sarif_raw:
+            sarif_groups[(item["rule_id"], item["severity"])].append(item)
+        for (rule_id, sev), items in sarif_groups.items():
+            first = items[0]
+            locs = list(dict.fromkeys(it["loc"] for it in items if it.get("loc")))
+            findings.append(
+                Finding(
+                    title=f"Temuan SAST/SARIF: {first['title']} ({rule_id})",
+                    severity=sev,
+                    cwe=first.get("cwe") or "CWE-20: Static Analysis Security Finding",
+                    cvss=DEFAULT_CVSS.get(sev, "5.3 (MEDIUM)"),
+                    loc=locs[0] if locs else scan.target,
+                    desc=first.get("message") or f"Analisis statis (SARIF) mendeteksi {len(items)} kemunculan aturan '{rule_id}'.",
+                    impact="Kelemahan pada kode sumber/konfigurasi berpotensi dieksploitasi apabila kode tersebut dideploy ke produksi.",
+                    mitigation=first.get("mitigation") or "Perbaiki pola kode sesuai aturan keamanan SAST/DevSecOps dan lakukan code review sebelum rilis.",
+                    evidence="\n".join(f"- {l}" for l in locs[:8]) or "-",
+                    source_file=first.get("source_file", "scan.sarif"),
+                    category="SAST / DevSecOps (SARIF)",
+                    poc_clue=f"Tempelkan screenshot potongan kode atau output SARIF untuk rule {rule_id}.",
+                )
+            )
+
+    # 9. Burp Suite XML / OWASP ZAP Findings
+    if scan.burp_zap_raw:
+        bz_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for item in scan.burp_zap_raw:
+            bz_groups[(item["title"], item["severity"])].append(item)
+        for (title_bz, sev_bz), items in bz_groups.items():
+            first = items[0]
+            locs = list(dict.fromkeys(it["loc"] for it in items if it.get("loc")))
+            findings.append(
+                Finding(
+                    title=title_bz,
+                    severity=sev_bz,
+                    cwe=first.get("cwe") or "CWE-16: Web Application Security Issue",
+                    cvss=DEFAULT_CVSS.get(sev_bz, "5.3 (MEDIUM)"),
+                    loc=locs[0] if locs else scan.target,
+                    desc=first.get("desc") or f"Pemindaian DAST ({first.get('tool', 'Burp/ZAP')}) mendeteksi isu '{title_bz}' pada {len(locs) or 1} endpoint.",
+                    impact="Berpotensi dimanfaatkan penyerang untuk mengakses data atau mengganggu integritas aplikasi web.",
+                    mitigation=first.get("mitigation") or "Terapkan perbaikan keamanan sesuai advisori DAST terkait.",
+                    evidence="\n".join(f"- {l}" for l in locs[:8]) or "-",
+                    source_file=first.get("source_file", "burp_zap"),
+                    category=f"DAST ({first.get('tool', 'Burp/ZAP')})",
+                    poc_clue=f"Tempelkan screenshot hasil request/response DAST untuk '{title_bz}' pada {locs[0] if locs else scan.target}.",
+                )
+            )
+
+    # 10. TestSSL / TLS Audit Findings
+    if scan.tls_raw:
+        for item in scan.tls_raw:
+            sev_t = item["severity"]
+            findings.append(
+                Finding(
+                    title=f"Kelemahan Konfigurasi TLS/SSL: {item['title']}",
+                    severity=sev_t,
+                    cwe=item.get("cwe") or "CWE-326: Inadequate Encryption Strength",
+                    cvss=DEFAULT_CVSS.get(sev_t, "5.3 (MEDIUM)"),
+                    loc=item.get("loc") or scan.target,
+                    desc=item.get("desc") or f"Audit SSL/TLS mendeteksi kelemahan '{item['title']}'.",
+                    impact="Membuka risiko penyadapan lalu lintas terenkripsi, serangan downgrade TLS, atau Man-in-the-Middle.",
+                    mitigation="Nonaktifkan protokol TLS 1.0/1.1 & cipher lemah (RC4/3DES/CBC), aktifkan TLS 1.2/1.3 dengan AEAD cipher serta HSTS.",
+                    evidence=item.get("evidence") or item.get("desc") or "-",
+                    source_file=item.get("source_file", "testssl.json"),
+                    category="Transport Security / TLS",
+                    poc_clue=f"Tempelkan screenshot hasil testssl.sh / SSL Labs untuk {item.get('loc') or scan.target}.",
+                )
+            )
+
+    # 11. SQLMap / Dalfox Confirmed Injection Findings
+    if scan.inject_raw:
+        for item in scan.inject_raw:
+            sev_i = item["severity"]
+            findings.append(
+                Finding(
+                    title=item["title"],
+                    severity=sev_i,
+                    cwe=item["cwe"],
+                    cvss=DEFAULT_CVSS.get(sev_i, "8.6 (HIGH)"),
+                    loc=item.get("loc") or scan.target,
+                    desc=item["desc"],
+                    impact="Penyerang dapat mengeksekusi payload injeksi secara langsung untuk mencuri basis data atau sesi pengguna.",
+                    mitigation=item["mitigation"],
+                    evidence=item.get("evidence") or "-",
+                    source_file=item.get("source_file", "sqlmap_dalfox.log"),
+                    category=item["category"],
+                    poc_clue=f"Tempelkan screenshot bukti eksploitasi / output tool untuk {item.get('loc') or scan.target}.",
+                )
+            )
+
+    for f in findings:
+        if not f.owasp:
+            f.owasp = map_owasp_top10(f)
+
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.title))
     return findings
 
 
-def _extract_zip_safely(raw_bytes: bytes) -> list[tuple[str, str]]:
+def map_owasp_top10(f: Finding) -> str:
+    """Map a Finding to OWASP Top 10:2021 category based on CWE, category, and title."""
+    blob = f"{f.cwe} {f.category} {f.title}".lower()
+    if any(k in blob for k in ("cwe-918", "ssrf")):
+        return "A10:2021 - Server-Side Request Forgery (SSRF)"
+    if any(k in blob for k in ("cwe-89", "cwe-79", "cwe-78", "cwe-94", "sqli", "sql injection", "xss", "rce", "command", "dalfox", "sqlmap")):
+        return "A03:2021 - Injection"
+    if any(k in blob for k in ("cwe-22", "cwe-284", "cwe-350", "403", "admin", "traversal", "lfi", "idor", "takeover", "access control")):
+        return "A01:2021 - Broken Access Control"
+    if any(k in blob for k in ("cwe-798", "secret", "token", "password", "credential", "jwt", "auth", "api key")):
+        return "A07:2021 - Identification and Authentication Failures"
+    if any(k in blob for k in ("cwe-326", "cwe-295", "ssl", "tls", "cipher", "crypto", "private key")):
+        return "A02:2021 - Cryptographic Failures"
+    if any(k in blob for k in ("cve-", "cwe-1395", "outdated", "vulnerable component")):
+        return "A06:2021 - Vulnerable and Outdated Components"
+    if any(k in blob for k in ("cwe-532", "log")):
+        return "A09:2021 - Security Logging and Monitoring Failures"
+    if any(k in blob for k in ("cwe-20", "param", "design")):
+        return "A04:2021 - Insecure Design"
+    return "A05:2021 - Security Misconfiguration"
+
+
+def _strip_html_tags(raw: str) -> str:
+    return re.sub(r"<[^>]+>", " ", raw or "").replace("&nbsp;", " ").strip()
+
+
+def _parse_burp_xml(content: str, source_file: str) -> list[dict[str, Any]]:
+    if "<!DOCTYPE" in content.upper() or "<!ENTITY" in content.upper():
+        return []
+    out: list[dict[str, Any]] = []
+    sev_map = {"high": "HIGH", "medium": "MEDIUM", "low": "LOW", "information": "INFO", "info": "INFO", "critical": "CRITICAL"}
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return []
+    for issue in root.findall("issue"):
+        name = (issue.findtext("name") or "Burp Issue").strip()
+        sev_raw = (issue.findtext("severity") or "info").strip().lower()
+        sev = sev_map.get(sev_raw, "INFO")
+        host = (issue.findtext("host") or "").strip()
+        path = (issue.findtext("path") or "").strip()
+        loc = f"{host}{path}" if host else path
+        desc = _strip_html_tags(issue.findtext("issueDetail") or issue.findtext("issueBackground") or "")
+        mit = _strip_html_tags(issue.findtext("remediationBackground") or issue.findtext("remediationDetail") or "")
+        vuln_cls = _strip_html_tags(issue.findtext("vulnerabilityClassifications") or "")
+        cwe_m = re.search(r"CWE-\d+", vuln_cls, re.I)
+        out.append({
+            "tool": "Burp Suite",
+            "title": name,
+            "severity": sev,
+            "loc": loc,
+            "desc": desc[:800],
+            "mitigation": mit[:800],
+            "cwe": cwe_m.group(0).upper() if cwe_m else "",
+            "source_file": source_file,
+        })
+    return out
+
+
+def _parse_zap_json(content: str, source_file: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    risk_map = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
+    try:
+        obj = json.loads(content)
+        sites = obj.get("site") if isinstance(obj, dict) else None
+        if not isinstance(sites, list):
+            return out
+        for site in sites:
+            if not isinstance(site, dict):
+                continue
+            for al in site.get("alerts") or []:
+                if not isinstance(al, dict):
+                    continue
+                name = str(al.get("name") or al.get("alert") or "ZAP Alert")
+                rc = str(al.get("riskcode") or "0")
+                sev = risk_map.get(rc, "INFO")
+                cwe_id = al.get("cweid")
+                instances = al.get("instances") or []
+                first_uri = instances[0].get("uri", "") if instances and isinstance(instances[0], dict) else str(site.get("@name") or "")
+                out.append({
+                    "tool": "OWASP ZAP",
+                    "title": name,
+                    "severity": sev,
+                    "loc": first_uri,
+                    "desc": _strip_html_tags(str(al.get("desc") or ""))[:800],
+                    "mitigation": _strip_html_tags(str(al.get("solution") or ""))[:800],
+                    "cwe": f"CWE-{cwe_id}" if cwe_id else "",
+                    "source_file": source_file,
+                })
+    except Exception:
+        return []
+    return out
+
+
+def _parse_zap_xml(content: str, source_file: str) -> list[dict[str, Any]]:
+    if "<!DOCTYPE" in content.upper() or "<!ENTITY" in content.upper():
+        return []
+    out: list[dict[str, Any]] = []
+    risk_map = {"3": "HIGH", "2": "MEDIUM", "1": "LOW", "0": "INFO"}
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return []
+    for al in root.findall(".//alertitem"):
+        name = (al.findtext("alert") or al.findtext("name") or "ZAP Alert").strip()
+        rc = (al.findtext("riskcode") or "0").strip()
+        sev = risk_map.get(rc, "INFO")
+        cwe_id = (al.findtext("cweid") or "").strip()
+        uri = (al.findtext("instances/instance/uri") or "").strip()
+        out.append({
+            "tool": "OWASP ZAP",
+            "title": name,
+            "severity": sev,
+            "loc": uri,
+            "desc": _strip_html_tags(al.findtext("desc") or "")[:800],
+            "mitigation": _strip_html_tags(al.findtext("solution") or "")[:800],
+            "cwe": f"CWE-{cwe_id}" if cwe_id else "",
+            "source_file": source_file,
+        })
+    return out
+
+
+def _parse_testssl_json(content: str, source_file: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    sev_keep = {"CRITICAL", "HIGH", "MEDIUM", "WARN"}
+    try:
+        loaded = json.loads(content)
+        entries = loaded if isinstance(loaded, list) else loaded.get("scanResult", []) if isinstance(loaded, dict) else []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity") or "OK").upper()
+            if sev not in sev_keep:
+                continue
+            norm_sev = "MEDIUM" if sev == "WARN" else sev
+            tid = str(item.get("id") or "tls-finding")
+            finding_txt = str(item.get("finding") or "")
+            ip_str = str(item.get("ip") or "")
+            port_str = str(item.get("port") or "443")
+            out.append({
+                "title": f"{tid} ({finding_txt[:70]})" if finding_txt else tid,
+                "severity": norm_sev,
+                "loc": f"{ip_str}:{port_str}" if ip_str else "",
+                "desc": finding_txt,
+                "cwe": str(item.get("cwe") or "CWE-326"),
+                "evidence": f"- [{norm_sev}] {tid}: {finding_txt}",
+                "source_file": source_file,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _parse_inject_log(content: str, source_file: str) -> list[dict[str, Any]]:
+    """Parse SQLMap or Dalfox output logs for confirmed SQLi / XSS findings."""
+    out: list[dict[str, Any]] = []
+    clean = strip_ansi(content)
+    # Dalfox: [V] Triggered XSS Payload (source: ...) https://...
+    for ln in clean.splitlines():
+        s = ln.strip()
+        if s.startswith("[V]") or "[POC]" in s:
+            u = URL_RE.search(s)
+            loc = _clean_url(u.group(0)) if u else source_file
+            out.append({
+                "title": "Cross-Site Scripting (XSS) Terverifikasi Dalfox",
+                "severity": "HIGH",
+                "cwe": "CWE-79: Improper Neutralization of Input During Web Page Generation",
+                "loc": loc,
+                "desc": "Pemindaian Dalfox memverifikasi injeksi payload XSS aktif pada endpoint target.",
+                "mitigation": "Terapkan context-aware output encoding, validasi input, dan Content-Security-Policy (CSP).",
+                "evidence": f"- {s[:240]}",
+                "category": "Cross-Site Scripting (XSS)",
+                "source_file": source_file,
+            })
+    # SQLMap: Parameter: id (GET) ... Type: boolean-based blind
+    if "Parameter:" in clean and ("Type:" in clean or "sqlmap" in clean.lower()):
+        param_m = re.search(r"Parameter:\s*([^\n]+)", clean)
+        type_m = re.search(r"Type:\s*([^\n]+)", clean)
+        title_m = re.search(r"Title:\s*([^\n]+)", clean)
+        u_m = URL_RE.search(clean)
+        if param_m and type_m:
+            out.append({
+                "title": f"SQL Injection Terverifikasi SQLMap ({param_m.group(1).strip()})",
+                "severity": "CRITICAL",
+                "cwe": "CWE-89: SQL Injection",
+                "loc": _clean_url(u_m.group(0)) if u_m else param_m.group(1).strip(),
+                "desc": f"SQLMap mengonfirmasi kerentanan SQL Injection pada parameter '{param_m.group(1).strip()}' ({title_m.group(1).strip() if title_m else type_m.group(1).strip()}).",
+                "mitigation": "Gunakan Prepared Statements / Parameterized Queries secara konsisten dan nonaktifkan pesan error SQL detail.",
+                "evidence": f"- Parameter: {param_m.group(1).strip()}\n- Type: {type_m.group(1).strip()}",
+                "category": "Injection (SQLi)",
+                "source_file": source_file,
+            })
+    return out
+
+
+def _parse_nmap_xml(content: str, source_file: str) -> list[dict[str, str]]:
+    """Safely parse Nmap XML (-oX) output into open port entries."""
+    if "<!DOCTYPE" in content.upper() or "<!ENTITY" in content.upper():
+        return []
+    ports_out: list[dict[str, str]] = []
+    try:
+        root = ET.fromstring(content)
+    except ET.ParseError:
+        return []
+    for host_el in root.findall("host"):
+        status_el = host_el.find("status")
+        if status_el is not None and status_el.get("state") not in (None, "up"):
+            continue
+        addr = ""
+        for a_el in host_el.findall("address"):
+            if a_el.get("addr"):
+                addr = a_el.get("addr", "")
+                break
+        hn_el = host_el.find("hostnames/hostname")
+        hostname = hn_el.get("name", "") if hn_el is not None else ""
+        host_label = hostname or addr or "target"
+        for port_el in host_el.findall("ports/port"):
+            state_el = port_el.find("state")
+            if state_el is None or state_el.get("state") != "open":
+                continue
+            port_id = port_el.get("portid", "")
+            proto = port_el.get("protocol", "tcp")
+            svc_el = port_el.find("service")
+            svc_name = svc_el.get("name", "") if svc_el is not None else ""
+            product = svc_el.get("product", "") if svc_el is not None else ""
+            version = svc_el.get("version", "") if svc_el is not None else ""
+            ports_out.append({
+                "host": host_label,
+                "port": port_id,
+                "proto": proto,
+                "service": svc_name,
+                "version": f"{product} {version}".strip(),
+                "source_file": source_file,
+            })
+    return ports_out
+
+
+def _parse_ffuf_json(content: str, source_file: str) -> tuple[list[str], list[str]]:
+    """Parse FFUF JSON output (-of json) into (sens_200, sens_403) URLs."""
+    s200, s403 = [], []
+    try:
+        obj = json.loads(content)
+        results = obj.get("results") if isinstance(obj, dict) else None
+        if not isinstance(results, list):
+            return s200, s403
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            status = int(item.get("status") or 0)
+            if not url:
+                continue
+            if status == 200:
+                s200.append(url)
+            elif status == 403:
+                s403.append(url)
+    except Exception:
+        return [], []
+    return s200, s403
+
+
+def _parse_sarif_json(content: str, source_file: str) -> list[dict[str, Any]]:
+    """Parse OASIS SARIF 2.1.0 output into structured SAST findings."""
+    out: list[dict[str, Any]] = []
+    try:
+        obj = json.loads(content)
+        runs = obj.get("runs") if isinstance(obj, dict) else None
+        if not isinstance(runs, list):
+            return out
+        level_map = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "INFO"}
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            rules_meta: dict[str, dict[str, Any]] = {}
+            driver = run.get("tool", {}).get("driver", {}) if isinstance(run.get("tool"), dict) else {}
+            for r in driver.get("rules") or []:
+                if isinstance(r, dict) and r.get("id"):
+                    rules_meta[str(r["id"])] = r
+            for res in run.get("results") or []:
+                if not isinstance(res, dict):
+                    continue
+                rule_id = str(res.get("ruleId") or "sarif-rule")
+                meta = rules_meta.get(rule_id, {})
+                lvl = str(res.get("level") or "warning").lower()
+                sev = level_map.get(lvl, "MEDIUM")
+                props = meta.get("properties") if isinstance(meta.get("properties"), dict) else {}
+                sec_sev = str(props.get("security-severity") or "")
+                try:
+                    if sec_sev and float(sec_sev) >= 9.0:
+                        sev = "CRITICAL"
+                except ValueError:
+                    pass
+                msg = ""
+                if isinstance(res.get("message"), dict):
+                    msg = str(res["message"].get("text") or "")
+                loc_str = ""
+                locs = res.get("locations") or []
+                if locs and isinstance(locs[0], dict):
+                    pl = locs[0].get("physicalLocation", {})
+                    uri = pl.get("artifactLocation", {}).get("uri", "")
+                    line = pl.get("region", {}).get("startLine", "")
+                    loc_str = f"{uri}:{line}" if line else uri
+                title = str((meta.get("shortDescription") or {}).get("text") or rule_id)
+                out.append({
+                    "rule_id": rule_id,
+                    "title": title,
+                    "severity": sev,
+                    "message": msg,
+                    "loc": loc_str,
+                    "cwe": ", ".join(props.get("tags", [])[:2]) if isinstance(props.get("tags"), list) else "",
+                    "mitigation": str((meta.get("help") or {}).get("text") or ""),
+                    "source_file": source_file,
+                })
+    except Exception:
+        return []
+    return out
+
+
+def detect_tech_stack(scan: TargetScanResult) -> list[str]:
+    """Infer web technology stack from URLs, Nuclei templates/tags, Nmap services, and JS artifacts."""
+    detected: set[str] = set()
+    url_blob = " ".join(scan.urls_crawled[:120] + scan.params[:80] + scan.sens_200[:60] + scan.js_files[:60]).lower()
+    if ".php" in url_blob:
+        detected.add("PHP")
+    if "/wp-content/" in url_blob or "/wp-login.php" in url_blob or "wp-json" in url_blob:
+        detected.add("WordPress")
+    if ".aspx" in url_blob or ".ashx" in url_blob:
+        detected.add("ASP.NET / IIS")
+    if ".jsp" in url_blob or ".do" in url_blob:
+        detected.add("Java Servlet / JSP")
+    if "/_next/" in url_blob:
+        detected.add("Next.js")
+    if "/api/v" in url_blob or "swagger" in url_blob or "graphql" in url_blob:
+        detected.add("REST / GraphQL API")
+
+    for n in scan.nuclei_raw:
+        blob = f"{n.get('template_id', '')} {' '.join(n.get('tags', []))}".lower()
+        for key, label in [
+            ("wordpress", "WordPress"),
+            ("joomla", "Joomla"),
+            ("laravel", "Laravel"),
+            ("codeigniter", "CodeIgniter"),
+            ("nginx", "Nginx"),
+            ("apache", "Apache HTTPd"),
+            ("iis", "Microsoft IIS"),
+            ("spring", "Java Spring"),
+            ("nodejs", "Node.js"),
+            ("php", "PHP"),
+        ]:
+            if key in blob:
+                detected.add(label)
+
+    for p in scan.open_ports:
+        svc = f"{p.get('service', '')} {p.get('version', '')}".strip()
+        if svc:
+            detected.add(svc[:40])
+
+    return sorted(detected)
+
+
+def _extract_zip_safely(raw_bytes: bytes) -> tuple[list[tuple[str, str]], list[tuple[str, bytes]]]:
     items: list[tuple[str, str]] = []
+    images: list[tuple[str, bytes]] = []
     total_uncompressed = 0
     try:
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
@@ -892,7 +1573,7 @@ def _extract_zip_safely(raw_bytes: bytes) -> list[tuple[str, str]]:
                 if ".." in norm_name.split("/"):
                     continue
                 low = norm_name.lower()
-                if low.endswith((".txt", ".json", ".jsonl", ".log", ".csv", ".js", ".xml")):
+                if low.endswith((".txt", ".json", ".jsonl", ".log", ".csv", ".js", ".xml", ".sarif", ".vaignore")):
                     data = zf.read(info.filename)
                     total_uncompressed += len(data)
                     if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
@@ -900,9 +1581,15 @@ def _extract_zip_safely(raw_bytes: bytes) -> list[tuple[str, str]]:
                     txt = decode_text_bytes(data)
                     if txt.strip():
                         items.append((norm_name, txt))
+                elif low.endswith(IMAGE_EXTS) and info.file_size <= MAX_IMAGE_BYTES:
+                    data = zf.read(info.filename)
+                    total_uncompressed += len(data)
+                    if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+                        break
+                    images.append((norm_name, data))
     except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError):
-        return []
-    return items
+        return [], []
+    return items, images
 
 
 def _parse_nuclei_content(content: str, source_file: str) -> list[dict[str, Any]]:
@@ -936,21 +1623,55 @@ def _parse_nuclei_content(content: str, source_file: str) -> list[dict[str, Any]
     return out
 
 
+def _group_key_from_path(path: str) -> str:
+    norm = path.replace("\\", "/").strip("/")
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2:
+        for seg in reversed(parts[:-1]):
+            if is_plausible_domain(seg):
+                return seg.lower()
+    return "__SINGLE__"
+
+
+def _parse_vaignore_lines(content: str) -> list[str]:
+    rules = []
+    for raw in content.splitlines():
+        ln = raw.strip()
+        if ln and not ln.startswith("#"):
+            rules.append(ln.lower())
+    return rules
+
+
 def parse_scan_files(
     file_items: list[tuple[str, bytes]],
     target_override: str = "",
     instansi_override: str = "",
     app_name_override: str = "",
+    extra_poc_images: list[PocImage] | None = None,
+    ignore_patterns: list[str] | None = None,
 ) -> list[TargetScanResult]:
-    """Parse individual scan files or .zip archives into structured TargetScanResult objects."""
+    """Parse individual scan files, .zip archives, and optional PoC screenshots into TargetScanResult objects."""
     expanded: list[tuple[str, str]] = []
+    raw_images: list[tuple[str, bytes]] = []
+    global_ignores: list[str] = [p.strip().lower() for p in (ignore_patterns or []) if p.strip()]
 
     for fname, raw_bytes in file_items:
-        if fname.lower().endswith(".zip"):
-            expanded.extend(_extract_zip_safely(raw_bytes))
+        low_fn = fname.lower()
+        if low_fn.endswith(".zip"):
+            z_texts, z_imgs = _extract_zip_safely(raw_bytes)
+            for zp, zc in z_texts:
+                if os.path.basename(zp).lower().endswith(".vaignore"):
+                    global_ignores.extend(_parse_vaignore_lines(zc))
+                else:
+                    expanded.append((zp, zc))
+            raw_images.extend(z_imgs)
+        elif low_fn.endswith(IMAGE_EXTS):
+            raw_images.append((fname, raw_bytes))
         else:
             txt = decode_text_bytes(raw_bytes)
-            if txt.strip():
+            if os.path.basename(low_fn).endswith(".vaignore"):
+                global_ignores.extend(_parse_vaignore_lines(txt))
+            elif txt.strip():
                 expanded.append((fname, txt))
 
     if not expanded:
@@ -958,15 +1679,16 @@ def parse_scan_files(
 
     grouped: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for path, content in expanded:
-        norm = path.replace("\\", "/").strip("/")
-        parts = [p for p in norm.split("/") if p]
-        group_key = "__SINGLE__"
-        if len(parts) >= 2:
-            for seg in reversed(parts[:-1]):
-                if is_plausible_domain(seg):
-                    group_key = seg.lower()
-                    break
-        grouped[group_key].append((path, content))
+        grouped[_group_key_from_path(path)].append((path, content))
+
+    grouped_imgs: dict[str, list[PocImage]] = defaultdict(list)
+    for img_path, img_bytes in raw_images:
+        poc = make_poc_image(img_bytes, img_path)
+        if poc:
+            m_idx = re.search(r"(?:poc|fig|gambar|finding)[_-]?(\d+)", poc.filename, re.I)
+            if m_idx:
+                poc.finding_index = int(m_idx.group(1))
+            grouped_imgs[_group_key_from_path(img_path)].append(poc)
 
     results: list[TargetScanResult] = []
     single_target = len(grouped) == 1
@@ -994,6 +1716,40 @@ def parse_scan_files(
 
             if role == "nuclei":
                 scan.nuclei_raw.extend(_parse_nuclei_content(content, src_base))
+                continue
+
+            if role == "nmap_xml":
+                scan.open_ports.extend(_parse_nmap_xml(content, src_base))
+                continue
+
+            if role == "ffuf_json":
+                f200, f403 = _parse_ffuf_json(content, src_base)
+                s200_set.update(f200)
+                s403_set.update(f403)
+                continue
+
+            if role == "sarif":
+                scan.sarif_raw.extend(_parse_sarif_json(content, src_base))
+                continue
+
+            if role == "burp_xml":
+                scan.burp_zap_raw.extend(_parse_burp_xml(content, src_base))
+                continue
+
+            if role == "zap_json":
+                scan.burp_zap_raw.extend(_parse_zap_json(content, src_base))
+                continue
+
+            if role == "zap_xml":
+                scan.burp_zap_raw.extend(_parse_zap_xml(content, src_base))
+                continue
+
+            if role == "testssl_json":
+                scan.tls_raw.extend(_parse_testssl_json(content, src_base))
+                continue
+
+            if role == "inject_log":
+                scan.inject_raw.extend(_parse_inject_log(content, src_base))
                 continue
 
             lines = [strip_ansi(ln).strip() for ln in content.splitlines() if strip_ansi(ln).strip()]
@@ -1030,7 +1786,6 @@ def parse_scan_files(
                     u = URL_RE.search(ln)
                     url_set.add(_clean_url(u.group(0)) if u else ln)
             else:
-                # Fallback for generic file (might also be JSON array nuclei or mixed URLs)
                 nuc_hits = _parse_nuclei_content(content, src_base)
                 if nuc_hits:
                     scan.nuclei_raw.extend(nuc_hits)
@@ -1049,6 +1804,31 @@ def parse_scan_files(
         scan.js_files = sorted(js_set)
         scan.sens_200 = sorted(s200_set)
         scan.sens_403 = sorted(s403_set)
+        scan.tech_stack = detect_tech_stack(scan)
+
+        # Attach PoC images matching this target (or global __SINGLE__ if single target)
+        scan.poc_images.extend(grouped_imgs.get(gkey, []))
+        if gkey != "__SINGLE__" and single_target:
+            scan.poc_images.extend(grouped_imgs.get("__SINGLE__", []))
+        if extra_poc_images:
+            for p_img in extra_poc_images:
+                if not p_img.target or p_img.target.lower() == target_domain.lower() or single_target:
+                    scan.poc_images.append(p_img)
+
+        all_findings = build_findings(scan)
+        if global_ignores:
+            kept: list[Finding] = []
+            suppressed = 0
+            for f in all_findings:
+                hay = f"{f.title} {f.loc} {f.cwe} {f.owasp}".lower()
+                if any(pat in hay for pat in global_ignores):
+                    suppressed += 1
+                else:
+                    kept.append(f)
+            scan.findings = kept
+            scan.suppressed_count = suppressed
+        else:
+            scan.findings = all_findings
 
         scan.raw_stats = {
             "subdomains": len(scan.subdomains),
@@ -1060,8 +1840,10 @@ def parse_scan_files(
             "sens_403": len(scan.sens_403),
             "secrets": len(scan.secrets),
             "nuclei_hits": len(scan.nuclei_raw),
+            "open_ports": len(scan.open_ports),
+            "poc_images": len(scan.poc_images),
+            "suppressed": scan.suppressed_count,
         }
-        scan.findings = build_findings(scan)
         results.append(scan)
 
     return results

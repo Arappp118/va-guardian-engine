@@ -11,5 +11,17 @@ services:
       - VA_OUTPUT_BASE=/app/VA_Reports_Output
       - VA_ADMIN_USER=${VA_ADMIN_USER:-}
       - VA_ADMIN_PASS=${VA_ADMIN_PASS:-}
+      - VA_AUTH_MODE=${VA_AUTH_MODE:-}
+      - VA_COOKIE_SECURE=${VA_COOKIE_SECURE:-}
+      - VA_RETENTION_DAYS=${VA_RETENTION_DAYS:-0}
+      - VA_USERS_JSON=${VA_USERS_JSON:-}
+      - VA_LLM_PROVIDER=${VA_LLM_PROVIDER:-none}
+      - VA_LLM_MODEL=${VA_LLM_MODEL:-}
+      - VA_LLM_BASE_URL=${VA_LLM_BASE_URL:-}
+      - VA_LLM_API_KEY=${VA_LLM_API_KEY:-}
+      - VA_WEBHOOK_TYPE=${VA_WEBHOOK_TYPE:-none}
+      - VA_WEBHOOK_URL=${VA_WEBHOOK_URL:-}
+      - VA_TELEGRAM_BOT_TOKEN=${VA_TELEGRAM_BOT_TOKEN:-}
+      - VA_TELEGRAM_CHAT_ID=${VA_TELEGRAM_CHAT_ID:-}
     volumes:
       - ./VA_Reports_Output:/app/VA_Reports_Output
